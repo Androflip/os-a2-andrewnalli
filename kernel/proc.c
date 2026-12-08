@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -14,6 +15,9 @@ struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
+
+static int mlfq_cursor[4] = {0, 0, 0, 0};
+static int mlfq_slices[4] = {1, 2, 4, 8};
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
@@ -124,6 +128,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // Initialize scheduling statistics and MLFQ state
+  p->runticks = 0;
+  p->nsched = 0;
+  p->ctime = ticks;
+  p->level = 0;
+  p->ticks_used = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -433,39 +444,43 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+    // Search from highest priority (0) to lowest (3).
+    for (int level = 0; level < 4 && !found; level++) {
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+      // Search the process table starting after this level's cursor.
+      for (int i = 1; i <= NPROC; i++) {
+        int index = (mlfq_cursor[level] + i) % NPROC;
+        p = &proc[index];
+
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE && p->level == level) {
+          mlfq_cursor[level] = index;
+          p->nsched++;
+
+          p->state = RUNNING;
+          c->proc = p;
+          swtch(&c->context, &p->context);
+
+          mycpu()->intena = 0;
+          c->proc = 0;
+          found = 1;
+        }
+
+        release(&p->lock);
+
+        if (found)
+          break;
       }
-      release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    if (found == 0)
       asm volatile("wfi");
-    }
   }
 }
 
@@ -699,5 +714,95 @@ procdump(void)
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
+  }
+}
+
+int
+getpinfo(uint64 addr, int max)
+{
+  struct proc *p;
+  struct pinfo info;
+  int count = 0;
+  struct proc *current = myproc();
+
+  if (max < 0)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC] && count < max; p++) {
+    acquire(&p->lock);
+
+    if (p->state != UNUSED) {
+      info.pid = p->pid;
+      info.state = p->state;
+      info.level = p->level;
+      info.runticks = p->runticks;
+      info.nsched = p->nsched;
+      info.ctime = p->ctime;
+      memmove(info.name, p->name, sizeof(info.name));
+
+      release(&p->lock);
+
+      if (copyout(current->pagetable, current->sz,
+                  addr + count * sizeof(info),
+                  (char *)&info, sizeof(info)) < 0)
+        return -1;
+
+      count++;
+    } else {
+      release(&p->lock);
+    }
+  }
+
+  return count;
+}
+
+int
+mlfq_tick(struct proc *p)
+{
+  int higher_priority = 0;
+
+  acquire(&p->lock);
+  
+  p->ticks_used++;
+
+  // Check whether the process has exhausted its time slice.
+  if (p->ticks_used >= mlfq_slices[p->level]) {
+    if (p->level < 3)
+      p->level++;
+
+    p->ticks_used = 0;
+    release(&p->lock);
+    return 1;
+  }
+
+  int current_level = p->level;
+  release(&p->lock);
+
+  // Check whether a higher-priority runnable process exists.
+  for (struct proc *other = proc; other < &proc[NPROC]; other++) {
+    acquire(&other->lock);
+
+    if (other->state == RUNNABLE && other->level < current_level)
+      higher_priority = 1;
+
+    release(&other->lock);
+
+    if (higher_priority)
+      break;
+  }
+
+  return higher_priority;
+}
+
+void
+mlfq_boost(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    p->level = 0;
+    p->ticks_used = 0;
+    release(&p->lock);
   }
 }

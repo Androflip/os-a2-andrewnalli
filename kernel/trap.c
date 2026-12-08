@@ -78,12 +78,18 @@ usertrap(void)
     setkilled(p);
   }
 
+    if (which_dev == 2) {
+    acquire(&p->lock);
+    p->runticks++;
+    release(&p->lock);
+  }
+
   if (killed(p))
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
-    yield();
+  if (which_dev == 2 && mlfq_tick(p))
+  yield();
 
   prepare_return();
 
@@ -153,8 +159,18 @@ kerneltrap()
     panic("kerneltrap");
   }
 
+  if (which_dev == 2) {
+    struct proc *p = myproc();
+    if (p != 0) {
+      acquire(&p->lock);
+      p->runticks++;
+      release(&p->lock);
+    }
+  }
+
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  struct proc *p = myproc();
+  if (which_dev == 2 && p != 0 && mlfq_tick(p))
     yield();
 
   // the yield() may have caused some traps to occur,
@@ -169,6 +185,10 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+
+    if (ticks % 64 == 0)
+      mlfq_boost();
+
     wakeup(&ticks);
     release(&tickslock);
   }
